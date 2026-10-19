@@ -3172,7 +3172,7 @@ namespace WTelegram
 						result = Enum.ToObject(rpc.type, result);
 					if (result is RpcError rpcError)
 					{
-						Helpers.Log(4, $"             → RpcError {rpcError.error_code,3} {rpcError.error_message,-24} #{(short)msgId.GetHashCode():X4}");
+						Helpers.Log(4, $"             → RpcError {rpcError.error_code,3} {rpcError.error_message,-24} #{(short)msgId.GetHashCode():X4} {RequestName(rpc.query)}");
 					}
 					else
 					{
@@ -3228,6 +3228,14 @@ namespace WTelegram
 			}
 			return new RpcResult { req_msg_id = msgId, result = result };
 		}
+
+		/// <summary>The request an error answers, for its log line: its name, and an edit's chat and message.</summary>
+		private static string RequestName(IObject query) => query switch
+		{
+			null => "",
+			TL.Methods.Messages_EditMessage edit => $"Messages_EditMessage {edit.peer?.ID}:{edit.id}",
+			_ => query.GetType().Name,
+		};
 
 		private sealed class Rpc
 		{
