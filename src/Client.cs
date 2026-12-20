@@ -1410,7 +1410,7 @@ namespace WTelegram
 				}
 				finally
 				{
-					sem.Release();
+					ReleaseSend(sem);
 				}
 			}
 			catch (Exception ex)
@@ -1628,7 +1628,9 @@ namespace WTelegram
 					FailForRetry(rpc, new IOException($"{why}; Telegram never confirmed receiving it"));
 				return;
 			}
-			var path = PickOtherAlivePath(-1);
+			// (not the path its last question stalled on, while another is open)
+			int stalled = Volatile.Read(ref rpc.stalledAskPath);
+			var path = (stalled >= 0 ? PickOtherAlivePath(stalled) : null) ?? PickOtherAlivePath(-1);
 			long reqId = 0, generation = -1;
 			if (path != null)
 			{
@@ -1650,10 +1652,22 @@ namespace WTelegram
 						}
 						finally
 						{
-							sem.Release();
+							ReleaseSend(sem);
 						}
-					// (a write stalled on its path is a question not asked: asked again, the in-flight mark not held)
-					await written.WaitAsync(TimeSpan.FromMilliseconds(CopyAnswerTimeoutMs));
+					// (a write stalled on its path is a question not asked: asked again, elsewhere when it can be, the
+					// in-flight mark not held)
+					try
+					{
+						await written.WaitAsync(TimeSpan.FromMilliseconds(CopyAnswerTimeoutMs));
+						Volatile.Write(ref rpc.stalledAskPath, -1);
+					}
+					catch (TimeoutException)
+					{
+						Volatile.Write(ref rpc.stalledAskPath, path.PathIndex);
+						_ = written.ContinueWith(late => _ = late.Exception, CancellationToken.None,
+							TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+						throw;
+					}
 				}
 				catch (Exception ex)
 				{
@@ -1911,7 +1925,8 @@ namespace WTelegram
 
 		/// <summary>The overdue-request sweep, every second, for every client (main or media DC, one connection or many)
 		/// until it is disposed: not tied to a connection's token, so it goes on through a full reconnect, when the path
-		/// monitors have ended and requests wait for a connection.</summary>
+		/// monitors have ended and requests wait for a connection. Dispose ends it, as it ends every task of the client:
+		/// a client left without Dispose keeps it (and itself) alive, like its reactor.</summary>
 		private async Task OverdueRequestWatcher()
 		{
 			while (!_disposed)
@@ -1926,6 +1941,14 @@ namespace WTelegram
 					Helpers.Log(4, $"{_dcSession?.DcID}>AskAboutOverdueRpcs: {ex}");
 				}
 			}
+		}
+
+		/// <summary>Gives back a send-semaphore slot. A semaphore disposed with its connection (DisposeAsync) has nothing
+		/// to give back to: the send that held it ends with the connection, its own error not masked by this one.</summary>
+		private static void ReleaseSend(SemaphoreSlim sem)
+		{
+			try { sem.Release(); }
+			catch (ObjectDisposedException) { }
 		}
 
 		/// <summary>Runs a monitor loop, started again after it throws (logged; a second, doubling to a minute while it
@@ -2245,7 +2268,7 @@ namespace WTelegram
 				}
 				finally
 				{
-					sem.Release();
+					ReleaseSend(sem);
 				}
 				await written;
 				var timeout = Task.Delay(Math.Max(PathDeadTimeout, 1) * 1000); // not path.Cts: a reconnect may null/dispose it
@@ -2298,7 +2321,7 @@ namespace WTelegram
 						}
 						finally
 						{
-							sem.Release();
+							ReleaseSend(sem);
 						}
 						// not awaited: it may queue behind this path's own (slow) writes, and this loop serves every path
 						var idlePath = path;
@@ -2696,7 +2719,7 @@ namespace WTelegram
 							}
 							finally
 							{
-								sem.Release();
+								ReleaseSend(sem);
 							}
 							// Not awaited here: the probe may wait behind this path's own writes (file parts on a slow
 							// uplink), and this loop serves every path. Its clock starts when it is written, so time
@@ -3395,6 +3418,7 @@ namespace WTelegram
 			internal int soleCopies; // copies that were the only live carrier (each has a watchdog)
 			internal int stateChecks; // msgs_state_req asked about this msg_id so far
 			internal int stateCheckInFlight; // 1 while a state request (or its re-check delay) is outstanding
+			internal int stalledAskPath = -1; // the path a state question's write last stalled on (-1: none); asked elsewhere next
 			internal int lastState = -1; // the server's last msgs_state_info byte for it (-1: never asked); Volatile. Only ever
 			                             // extends the wait for one it said it is processing (a stale value costs time, nothing else)
 			internal volatile bool serverHasIt; // a state answer said "received": never a new msg_id after that
@@ -5074,7 +5098,7 @@ namespace WTelegram
 						_ = waiting.ContinueWith(granted =>
 						{
 							if (granted.Status == TaskStatus.RanToCompletion)
-								try { sem.Release(); } catch (ObjectDisposedException) { } // (its connection is gone with it)
+								ReleaseSend(sem); // (its connection may be gone with it)
 							else
 								_ = granted.Exception; // (observed)
 						}, TaskScheduler.Default);
@@ -5084,7 +5108,7 @@ namespace WTelegram
 					// (settled as the slot was granted: not written, the slot given back)
 					if (carried.tcs.Task.IsCompleted)
 					{
-						sem.Release();
+						ReleaseSend(sem);
 						return;
 					}
 				}
@@ -5262,7 +5286,7 @@ namespace WTelegram
 			}
 			finally
 			{
-				sem.Release();
+				ReleaseSend(sem);
 			}
 			if (pathWrite != null)
 			{
