@@ -391,6 +391,7 @@ namespace WTelegram
 		private const long AskAfterSilenceMs = 30_000; // a written request unanswered this long is asked about (a copy can still fetch a lost answer)
 		private const long ProcessingCapMs = 900_000; // one the server says it is still processing is waited for up to this long in all
 		private const int AsksPerSweep = 16; // new state questions one sweep starts (the oldest first): no storm after a mass stall
+		private const int MaxOpenAsks = 64; // ... and no new one while this many are open (each re-asked every CopyAnswerTimeoutMs)
 		// msg_id of each msgs_state_req we sent → the request it asks about
 		private readonly ConcurrentDictionary<long, Rpc> _stateChecks = new();
 		private const int MaxCopies = 8;
@@ -1617,15 +1618,14 @@ namespace WTelegram
 			bool processing = last >= 0 && (last & 7) == 4 && (last & 64) == 0;
 			if (age > ServerMsgIdWindowMs && !(processing && age <= ProcessingCapMs))
 			{
-				// The old msg_id can no longer run, nor any copy of it go out (past CopyMaxAgeMs). A new one is safe for
-				// a request that never reached the server: never written nor copied, or "not received" at its last
-				// question (it cannot arrive now). Anything else that may have reached the server (confirmed, or
-				// written: its answer may be what got lost) gets an error, never a second execution.
-				bool neverReceived = !rpc.serverHasIt && last >= 0 && (last & 7) is 2 or 3;
-				if (!neverReceived && (rpc.serverHasIt || Volatile.Read(ref rpc.writtenTicks) != 0 || rpc.copyAttempted))
+				// The old msg_id can no longer run. A new one is safe only for a request that never reached the wire
+				// (never written, never copied). Anything that may have reached the server (confirmed, or written: its
+				// answer may be what got lost) gets an error, never a second execution. (A "not received" answer is
+				// not enough: a copy queued before that question may have gone out after it.)
+				if (rpc.serverHasIt || Volatile.Read(ref rpc.writtenTicks) != 0 || rpc.copyAttempted)
 					FailPending(rpc, null, $"{why}; received by Telegram but never answered", new TimeoutException($"Telegram did not answer {rpc.query?.GetType().Name.TrimEnd('_')} (msg_id {rpc.msgId}); not retried, it may have been executed"));
 				else
-					FailForRetry(rpc, new IOException($"{why}; Telegram never received it"));
+					FailForRetry(rpc, new IOException($"{why}; Telegram never confirmed receiving it"));
 				return;
 			}
 			var path = PickOtherAlivePath(-1);
@@ -1888,15 +1888,22 @@ namespace WTelegram
 			lock (_pendingRpcs)
 				pending = [.. _pendingRpcs.Values];
 			var overdue = new List<Rpc>();
+			int open = 0;
 			foreach (var rpc in pending)
 			{
-				if (rpc.query == null || rpc.type == typeof(Pong) || Volatile.Read(ref rpc.stateCheckInFlight) != 0)
+				if (Volatile.Read(ref rpc.stateCheckInFlight) != 0)
+				{
+					open++;
+					continue;
+				}
+				if (rpc.query == null || rpc.type == typeof(Pong))
 					continue;
 				long written = Math.Max(Volatile.Read(ref rpc.writtenTicks), Volatile.Read(ref rpc.lastCopyTicks));
 				if (written > 0 ? now - written > AskAfterSilenceMs : now - rpc.sentTicks > CopyMaxAgeMs)
 					overdue.Add(rpc);
 			}
-			foreach (var rpc in overdue.OrderBy(r => r.sentTicks).Take(AsksPerSweep))
+			// (each open question is asked again every CopyAnswerTimeoutMs: bounding the open ones bounds the asking)
+			foreach (var rpc in overdue.OrderBy(r => r.sentTicks).Take(Math.Min(AsksPerSweep, Math.Max(0, MaxOpenAsks - open))))
 				_ = CheckStateOrRetryAsync(rpc, "no answer");
 		}
 
@@ -1919,10 +1926,12 @@ namespace WTelegram
 			}
 		}
 
-		/// <summary>Runs a monitor loop, started again a second after it throws (logged): one fault must not end every
-		/// rescue for the life of the connection. A loop that returns, or is cancelled, ends here too.</summary>
+		/// <summary>Runs a monitor loop, started again after it throws (logged; a second, doubling to a minute while it
+		/// keeps throwing): one fault must not end every rescue for the life of the connection. A loop that returns,
+		/// or is cancelled, ends here too.</summary>
 		private async Task Supervised(Func<Task> loop, string name, CancellationToken ct)
 		{
+			int restartDelayMs = 1000;
 			while (!ct.IsCancellationRequested && !_disposed)
 			{
 				try
@@ -1936,9 +1945,10 @@ namespace WTelegram
 				}
 				catch (Exception ex)
 				{
-					Helpers.Log(4, $"{_dcSession?.DcID}>{name} failed, started again: {ex}");
+					Helpers.Log(4, $"{_dcSession?.DcID}>{name} failed, started again in {restartDelayMs / 1000} s: {ex}");
 				}
-				try { await Task.Delay(1000, ct); } catch (OperationCanceledException) { return; }
+				try { await Task.Delay(restartDelayMs, ct); } catch (OperationCanceledException) { return; }
+				restartDelayMs = Math.Min(restartDelayMs * 2, 60_000); // (a loop that throws every time: once a minute)
 			}
 		}
 
@@ -3373,7 +3383,8 @@ namespace WTelegram
 			internal int soleCopies; // copies that were the only live carrier (each has a watchdog)
 			internal int stateChecks; // msgs_state_req asked about this msg_id so far
 			internal int stateCheckInFlight; // 1 while a state request (or its re-check delay) is outstanding
-			internal int lastState = -1; // the server's last msgs_state_info byte for it (-1: never asked); Volatile
+			internal int lastState = -1; // the server's last msgs_state_info byte for it (-1: never asked); Volatile. Only ever
+			                             // extends the wait for one it said it is processing (a stale value costs time, nothing else)
 			internal volatile bool serverHasIt; // a state answer said "received": never a new msg_id after that
 			// a BadMsgNotification 32/33 named this request's own msg_id (not a copy's container: that is the container's
 			// seqno): every copy carries the same message, msg_id and seqno, and the server's record only grows, so it can
@@ -5015,7 +5026,8 @@ namespace WTelegram
 						ForgetPending(rpc); // not answered: drop it so it cannot linger beside Invoke's retry
 						throw;
 					}
-					HedgeIfWanted(rpc);
+					if (rpc != null && !rpc.tcs.Task.IsCompleted) // (settled while it waited to be sent: nothing to hedge)
+						HedgeIfWanted(rpc);
 					return;
 				}
 			}
@@ -5025,16 +5037,18 @@ namespace WTelegram
 			int writeLength = 0;
 			long writeGeneration = 0;
 			var sem = _sendSemaphore;
+			// (the request this send carries: its own, or the one inside the container)
+			var carried = rpc ?? containedRpc;
 			try
 			{
-				if (rpc == null)
+				if (carried == null)
 					await sem.WaitAsync(_cts.Token);
 				else
 				{
 					// (a request settled while it waits here, by the overdue sweep, has its answer: the caller is let go
 					// at once, and the slot, should it be granted after all, is given back)
 					var waiting = sem.WaitAsync(_cts.Token);
-					if (await Task.WhenAny(waiting, rpc.tcs.Task) != waiting)
+					if (await Task.WhenAny(waiting, carried.tcs.Task) != waiting)
 					{
 						_ = waiting.ContinueWith(granted =>
 						{
@@ -5046,6 +5060,12 @@ namespace WTelegram
 						return;
 					}
 					await waiting;
+					// (settled as the slot was granted: not written, the slot given back)
+					if (carried.tcs.Task.IsCompleted)
+					{
+						sem.Release();
+						return;
+					}
 				}
 			}
 			catch (Exception ex)
