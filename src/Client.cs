@@ -1880,8 +1880,9 @@ namespace WTelegram
 		/// to <see cref="ProcessingCapMs"/>. Without this only some events started that question (a dead path, a stall of
 		/// a request not yet copied), and a request whose carrier looked alive but was never answered waited forever: its
 		/// caller with it (makefox prod 2026-12-19, a user's lock held for hours by a send that never returned), and for a
-		/// file part, its transfer lease. At most <see cref="AsksPerSweep"/> new questions a sweep, the oldest first. Pings
-		/// and the bare request (query null) are the connection's own.</summary>
+		/// file part, its transfer lease. At most <see cref="AsksPerSweep"/> new questions a sweep, the oldest first. A ping
+		/// sent through Invoke (KeepAlive's) is swept like any request; the bare request (query null) has its own bound
+		/// (InvokeBare).</summary>
 		private void AskAboutOverdueRpcs()
 		{
 			long now = Environment.TickCount64;
@@ -1897,7 +1898,7 @@ namespace WTelegram
 					open++;
 					continue;
 				}
-				if (rpc.query == null || rpc.type == typeof(Pong))
+				if (rpc.query == null)
 					continue;
 				long written = Math.Max(Volatile.Read(ref rpc.writtenTicks), Volatile.Read(ref rpc.lastCopyTicks));
 				if (written > 0 ? now - written > AskAfterSilenceMs : now - rpc.sentTicks > CopyMaxAgeMs)
@@ -1980,7 +1981,13 @@ namespace WTelegram
 					resent++;
 				else if (_paths.Count == 0) // legacy single connection (MTProxy/HTTP): no copies possible
 				{
-					if (FailForRetry(rpc, reactorError.Exception))
+					// (one written may have run: an error, never a second execution; one never written goes back to Invoke)
+					if (Volatile.Read(ref rpc.writtenTicks) != 0)
+					{
+						if (FailPending(rpc, null, "reconnected; written, not answered", new TimeoutException($"Telegram did not answer {rpc.query?.GetType().Name.TrimEnd('_')} before the connection was lost; not retried, it may have been executed")))
+							retried++;
+					}
+					else if (FailForRetry(rpc, reactorError.Exception))
 						retried++;
 				}
 				else
@@ -5217,7 +5224,16 @@ namespace WTelegram
 					// (marked before the write: from here it may reach the server, so it is never given a new msg_id)
 					if (carried != null)
 						Volatile.Write(ref carried.writtenTicks, Environment.TickCount64);
-					await _networkStream.WriteAsync(buffer, 0, frameLength);
+					var legacyWrite = _networkStream.WriteAsync(buffer, 0, frameLength);
+					// (a write stalled past its request's settling, by the overdue sweep: the connection is closed, its
+					// reactor reconnects, and the caller is let go; as the multipath write's WhenAny)
+					if (carried != null && await Task.WhenAny(legacyWrite, carried.tcs.Task) != legacyWrite)
+					{
+						_ = legacyWrite.ContinueWith(stalled => _ = stalled.Exception, TaskContinuationOptions.OnlyOnFaulted);
+						_networkStream?.Close();
+						return;
+					}
+					await legacyWrite;
 				}
 				else
 				{
@@ -5384,6 +5400,10 @@ namespace WTelegram
 			if (await Task.WhenAny(bareRpc.Task, Task.Delay((int)ServerMsgIdWindowMs)) != bareRpc.Task)
 			{
 				Interlocked.CompareExchange(ref _bareRpc, null, bareRpc);
+				// (out of the pending requests, its task observed: nothing answers it, nothing is handed its late answer
+				// but the bare request the connection is retried with, whose nonce check refuses it)
+				PullPendingRequest(bareRpc.msgId);
+				_ = bareRpc.Task.ContinueWith(abandoned => _ = abandoned.Exception, TaskContinuationOptions.OnlyOnFaulted);
 				throw new TimeoutException($"Telegram did not answer {typeof(T).Name} in the key exchange");
 			}
 			var result = await bareRpc.Task;
