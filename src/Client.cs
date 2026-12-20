@@ -1652,7 +1652,8 @@ namespace WTelegram
 						{
 							sem.Release();
 						}
-					await written;
+					// (a write stalled on its path is a question not asked: asked again, the in-flight mark not held)
+					await written.WaitAsync(TimeSpan.FromMilliseconds(CopyAnswerTimeoutMs));
 				}
 				catch (Exception ex)
 				{
@@ -1934,6 +1935,7 @@ namespace WTelegram
 			int restartDelayMs = 1000;
 			while (!ct.IsCancellationRequested && !_disposed)
 			{
+				long started = Environment.TickCount64;
 				try
 				{
 					await loop();
@@ -1945,6 +1947,9 @@ namespace WTelegram
 				}
 				catch (Exception ex)
 				{
+					// (a loop that ran well for over a minute before it threw is started again after a second)
+					if (Environment.TickCount64 - started > 60_000)
+						restartDelayMs = 1000;
 					Helpers.Log(4, $"{_dcSession?.DcID}>{name} failed, started again in {restartDelayMs / 1000} s: {ex}");
 				}
 				try { await Task.Delay(restartDelayMs, ct); } catch (OperationCanceledException) { return; }
@@ -4098,6 +4103,10 @@ namespace WTelegram
 		/// <summary>Counted in flight (HttpMode refuses meanwhile): the count is taken synchronously, under ConnectAsync's lock</summary>
 		private async Task DoConnectAsync(bool quickResume)
 		{
+			// The overdue-request sweep: once per client, whatever its connections, from its first connect (the
+			// connect's own requests, InitConnection's among them, are swept too) for its life
+			if (Interlocked.Exchange(ref _overdueWatcherStarted, 1) == 0)
+				_ = OverdueRequestWatcher();
 			Interlocked.Increment(ref _connectsInFlight);
 			try
 			{
@@ -4389,10 +4398,6 @@ namespace WTelegram
 				await _secondaryPathsTask;
 				_secondaryPathsTask = null;
 			}
-
-			// The overdue-request sweep: once per client, whatever its connections, for its life
-			if (Interlocked.Exchange(ref _overdueWatcherStarted, 1) == 0)
-				_ = OverdueRequestWatcher();
 
 			// Start health/stall monitors now that all paths have been attempted
 			if (usingPaths && localEPs?.Count > 1)
@@ -5053,7 +5058,7 @@ namespace WTelegram
 						_ = waiting.ContinueWith(granted =>
 						{
 							if (granted.Status == TaskStatus.RanToCompletion)
-								sem.Release();
+								try { sem.Release(); } catch (ObjectDisposedException) { } // (its connection is gone with it)
 							else
 								_ = granted.Exception; // (observed)
 						}, TaskScheduler.Default);
@@ -5209,11 +5214,16 @@ namespace WTelegram
 #if OBFUSCATION
 					_sendCtr?.EncryptDecrypt(buffer.AsSpan(0, frameLength));
 #endif
+					// (marked before the write: from here it may reach the server, so it is never given a new msg_id)
+					if (carried != null)
+						Volatile.Write(ref carried.writtenTicks, Environment.TickCount64);
 					await _networkStream.WriteAsync(buffer, 0, frameLength);
 				}
 				else
 				{
-					// HTTP mode
+					// HTTP mode (marked as written, as above)
+					if (carried != null)
+						Volatile.Write(ref carried.writtenTicks, Environment.TickCount64);
 					receiveTask = SendReceiveHttp(buffer, frameLength);
 				}
 				_lastSentMsg = msg;
@@ -5370,6 +5380,12 @@ namespace WTelegram
 		retry:
 			var bareRpc = _bareRpc = new Rpc { type = typeof(T) };
 			await SendAsync(request, false, _bareRpc);
+			// (bounded like every request: past the server's msg_id window it can no longer be answered)
+			if (await Task.WhenAny(bareRpc.Task, Task.Delay((int)ServerMsgIdWindowMs)) != bareRpc.Task)
+			{
+				Interlocked.CompareExchange(ref _bareRpc, null, bareRpc);
+				throw new TimeoutException($"Telegram did not answer {typeof(T).Name} in the key exchange");
+			}
 			var result = await bareRpc.Task;
 			if (result is ReactorError)
 				goto retry;
