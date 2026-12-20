@@ -291,6 +291,7 @@ namespace WTelegram
 		private int _saltChangeCounter;
 		private Task _reactorTask;
 		private Rpc _bareRpc;
+		private int _overdueWatcherStarted; // 1 once OverdueRequestWatcher runs (Interlocked)
 		private readonly Dictionary<long, Rpc> _pendingRpcs = [];
 		private SemaphoreSlim _sendSemaphore = new(0);
 		private readonly SemaphoreSlim _semaphore = new(1);
@@ -387,6 +388,9 @@ namespace WTelegram
 		// one. It also bounds the state-check loop: a request still unanswered then is retried with a new msg_id
 		// if the server never had it, or fails with a TimeoutException (never retried) if it did.
 		private const long ServerMsgIdWindowMs = 330_000;
+		private const long AskAfterSilenceMs = 30_000; // a written request unanswered this long is asked about (a copy can still fetch a lost answer)
+		private const long ProcessingCapMs = 900_000; // one the server says it is still processing is waited for up to this long in all
+		private const int AsksPerSweep = 16; // new state questions one sweep starts (the oldest first): no storm after a mass stall
 		// msg_id of each msgs_state_req we sent → the request it asks about
 		private readonly ConcurrentDictionary<long, Rpc> _stateChecks = new();
 		private const int MaxCopies = 8;
@@ -1591,15 +1595,37 @@ namespace WTelegram
 					return; // answered meanwhile
 			if (Interlocked.CompareExchange(ref rpc.stateCheckInFlight, 1, 0) != 0)
 				return; // one question at a time (the sweep runs every second)
-			if (Environment.TickCount64 - rpc.sentTicks > ServerMsgIdWindowMs)
+			try
 			{
-				// The old msg_id can no longer run. A new one is safe only for a request that never reached the
-				// wire (never written, never copied). Anything that may have reached the server (confirmed, or
-				// just written: its answer may be what got lost) gets an error, never a second execution.
-				if (rpc.serverHasIt || Volatile.Read(ref rpc.writtenTicks) != 0 || rpc.copyAttempted)
+				await AskStateAsync(rpc, why);
+			}
+			catch (Exception ex)
+			{
+				// (whatever threw, the mark is given back: the next sweep asks again)
+				Volatile.Write(ref rpc.stateCheckInFlight, 0);
+				Helpers.Log(4, $"{_dcSession?.DcID}>State check of #{(short)rpc.msgId.GetHashCode():X4}: {ex}");
+			}
+		}
+
+		/// <summary><see cref="CheckStateOrRetryAsync"/>'s question, the in-flight mark held: settles a request past the
+		/// window, or asks the server about it on a live path (or, none up, asks again later).</summary>
+		private async Task AskStateAsync(Rpc rpc, string why)
+		{
+			long age = Environment.TickCount64 - rpc.sentTicks;
+			int last = Volatile.Read(ref rpc.lastState);
+			// (the server's last word was that it is still processing it: waited for, asked on, up to ProcessingCapMs)
+			bool processing = last >= 0 && (last & 7) == 4 && (last & 64) == 0;
+			if (age > ServerMsgIdWindowMs && !(processing && age <= ProcessingCapMs))
+			{
+				// The old msg_id can no longer run, nor any copy of it go out (past CopyMaxAgeMs). A new one is safe for
+				// a request that never reached the server: never written nor copied, or "not received" at its last
+				// question (it cannot arrive now). Anything else that may have reached the server (confirmed, or
+				// written: its answer may be what got lost) gets an error, never a second execution.
+				bool neverReceived = !rpc.serverHasIt && last >= 0 && (last & 7) is 2 or 3;
+				if (!neverReceived && (rpc.serverHasIt || Volatile.Read(ref rpc.writtenTicks) != 0 || rpc.copyAttempted))
 					FailPending(rpc, null, $"{why}; received by Telegram but never answered", new TimeoutException($"Telegram did not answer {rpc.query?.GetType().Name.TrimEnd('_')} (msg_id {rpc.msgId}); not retried, it may have been executed"));
 				else
-					FailForRetry(rpc, new IOException($"{why}; Telegram never confirmed receiving it"));
+					FailForRetry(rpc, new IOException($"{why}; Telegram never received it"));
 				return;
 			}
 			var path = PickOtherAlivePath(-1);
@@ -1671,6 +1697,7 @@ namespace WTelegram
 		{
 			// stateCheckInFlight is still 1 here; RecheckLaterAsync holds it through its delay so the sweep does not re-ask
 			string query = rpc.query?.GetType().Name.TrimEnd('_');
+			Volatile.Write(ref rpc.lastState, state);
 			try
 			{
 				switch (state & 7)
@@ -1844,24 +1871,75 @@ namespace WTelegram
 			}
 		}
 
-		/// <summary>Every request still unanswered past <see cref="CopyMaxAgeMs"/> with no question about it under way is
-		/// asked about (<see cref="CheckStateOrRetryAsync"/>): the server's answer settles it, re-checked every
-		/// <see cref="CopyAnswerTimeoutMs"/>, and past <see cref="ServerMsgIdWindowMs"/> it fails (or, never written,
-		/// goes back to Invoke). Without this only some events started that question (a dead path, a stall of a
-		/// request not yet copied), and a request whose carrier looked alive but was never answered waited forever:
-		/// its caller with it (2026-12-19, a user's lock held for hours by a send that never returned), and for a file
-		/// part, the transfer lease it held, starving every later upload. Pings and the bare request are the
-		/// connection's own, settled by their paths.</summary>
+		/// <summary>Asks about every request that is overdue (<see cref="CheckStateOrRetryAsync"/>), with no question about
+		/// it under way: a written one unanswered <see cref="AskAfterSilenceMs"/> after its last write or copy, while a copy
+		/// can still fetch a lost answer; one never written, past <see cref="CopyMaxAgeMs"/>. The server's answer settles
+		/// it (re-asked every <see cref="CopyAnswerTimeoutMs"/>); past <see cref="ServerMsgIdWindowMs"/> it fails, goes back
+		/// to Invoke where the server never had it, or, while the server says it is still processing it, is waited for up
+		/// to <see cref="ProcessingCapMs"/>. Without this only some events started that question (a dead path, a stall of
+		/// a request not yet copied), and a request whose carrier looked alive but was never answered waited forever: its
+		/// caller with it (makefox prod 2026-12-19, a user's lock held for hours by a send that never returned), and for a
+		/// file part, its transfer lease. At most <see cref="AsksPerSweep"/> new questions a sweep, the oldest first. Pings
+		/// and the bare request (query null) are the connection's own.</summary>
 		private void AskAboutOverdueRpcs()
 		{
 			long now = Environment.TickCount64;
 			Rpc[] pending;
 			lock (_pendingRpcs)
 				pending = [.. _pendingRpcs.Values];
+			var overdue = new List<Rpc>();
 			foreach (var rpc in pending)
-				if (rpc.query != null && rpc.type != typeof(Pong) && rpc != _bareRpc
-					&& now - rpc.sentTicks > CopyMaxAgeMs && Volatile.Read(ref rpc.stateCheckInFlight) == 0)
-					_ = CheckStateOrRetryAsync(rpc, $"no answer in {CopyMaxAgeMs / 1000} s");
+			{
+				if (rpc.query == null || rpc.type == typeof(Pong) || Volatile.Read(ref rpc.stateCheckInFlight) != 0)
+					continue;
+				long written = Math.Max(Volatile.Read(ref rpc.writtenTicks), Volatile.Read(ref rpc.lastCopyTicks));
+				if (written > 0 ? now - written > AskAfterSilenceMs : now - rpc.sentTicks > CopyMaxAgeMs)
+					overdue.Add(rpc);
+			}
+			foreach (var rpc in overdue.OrderBy(r => r.sentTicks).Take(AsksPerSweep))
+				_ = CheckStateOrRetryAsync(rpc, "no answer");
+		}
+
+		/// <summary>The overdue-request sweep, every second, for every client (main or media DC, one connection or many)
+		/// until it is disposed: not tied to a connection's token, so it goes on through a full reconnect, when the path
+		/// monitors have ended and requests wait for a connection.</summary>
+		private async Task OverdueRequestWatcher()
+		{
+			while (!_disposed)
+			{
+				await Task.Delay(1000);
+				try
+				{
+					AskAboutOverdueRpcs();
+				}
+				catch (Exception ex)
+				{
+					Helpers.Log(4, $"{_dcSession?.DcID}>AskAboutOverdueRpcs: {ex}");
+				}
+			}
+		}
+
+		/// <summary>Runs a monitor loop, started again a second after it throws (logged): one fault must not end every
+		/// rescue for the life of the connection. A loop that returns, or is cancelled, ends here too.</summary>
+		private async Task Supervised(Func<Task> loop, string name, CancellationToken ct)
+		{
+			while (!ct.IsCancellationRequested && !_disposed)
+			{
+				try
+				{
+					await loop();
+					return;
+				}
+				catch (OperationCanceledException) when (ct.IsCancellationRequested)
+				{
+					return;
+				}
+				catch (Exception ex)
+				{
+					Helpers.Log(4, $"{_dcSession?.DcID}>{name} failed, started again: {ex}");
+				}
+				try { await Task.Delay(1000, ct); } catch (OperationCanceledException) { return; }
+			}
 		}
 
 		/// <summary>After a reconnect within the same session: re-send each pending request with its own
@@ -2170,7 +2248,6 @@ namespace WTelegram
 					continue;
 				await CopyStalledRpcsAsync(probe: false);
 				await RescueStrandedRpcsAsync("No live connection", new IOException("No live connection carries the request"));
-				AskAboutOverdueRpcs();
 				LogCopyStats();
 				TransportPath[] snapshot;
 				lock (_pathsLock)
@@ -2662,7 +2739,6 @@ namespace WTelegram
 				// sent) gets a copy on the other path, and its path is probed now. Never a kill.
 				await CopyStalledRpcsAsync(probe: true);
 				await RescueStrandedRpcsAsync("No live connection", new IOException("No live connection carries the request"));
-				AskAboutOverdueRpcs();
 				LogCopyStats();
 
 				DecayPenalties(snapshot);
@@ -3297,6 +3373,7 @@ namespace WTelegram
 			internal int soleCopies; // copies that were the only live carrier (each has a watchdog)
 			internal int stateChecks; // msgs_state_req asked about this msg_id so far
 			internal int stateCheckInFlight; // 1 while a state request (or its re-check delay) is outstanding
+			internal int lastState = -1; // the server's last msgs_state_info byte for it (-1: never asked); Volatile
 			internal volatile bool serverHasIt; // a state answer said "received": never a new msg_id after that
 			// a BadMsgNotification 32/33 named this request's own msg_id (not a copy's container: that is the container's
 			// seqno): every copy carries the same message, msg_id and seqno, and the server's record only grows, so it can
@@ -4302,13 +4379,18 @@ namespace WTelegram
 				_secondaryPathsTask = null;
 			}
 
+			// The overdue-request sweep: once per client, whatever its connections, for its life
+			if (Interlocked.Exchange(ref _overdueWatcherStarted, 1) == 0)
+				_ = OverdueRequestWatcher();
+
 			// Start health/stall monitors now that all paths have been attempted
 			if (usingPaths && localEPs?.Count > 1)
 			{
 				if (_parentClient == null)
 				{
 					// Main client: full health monitor with liveness probing, stall detection, penalty decay.
-					_ = PathHealthMonitor(_cts.Token);
+					var monitorToken = _cts.Token;
+					_ = Supervised(() => PathHealthMonitor(monitorToken), "path health monitor", monitorToken);
 				}
 				else
 				{
@@ -4316,7 +4398,8 @@ namespace WTelegram
 					// No liveness probing (Telegram delays Pong while processing file parts),
 					// but we DO need stall detection because file transfers are the primary
 					// use case and stalls are the most impactful failure mode.
-					_ = ChildStallWatcher(_cts.Token);
+					var watcherToken = _cts.Token;
+					_ = Supervised(() => ChildStallWatcher(watcherToken), "stall watcher", watcherToken);
 				}
 			}
 		}
@@ -4944,7 +5027,26 @@ namespace WTelegram
 			var sem = _sendSemaphore;
 			try
 			{
-				await sem.WaitAsync(_cts.Token);
+				if (rpc == null)
+					await sem.WaitAsync(_cts.Token);
+				else
+				{
+					// (a request settled while it waits here, by the overdue sweep, has its answer: the caller is let go
+					// at once, and the slot, should it be granted after all, is given back)
+					var waiting = sem.WaitAsync(_cts.Token);
+					if (await Task.WhenAny(waiting, rpc.tcs.Task) != waiting)
+					{
+						_ = waiting.ContinueWith(granted =>
+						{
+							if (granted.Status == TaskStatus.RanToCompletion)
+								sem.Release();
+							else
+								_ = granted.Exception; // (observed)
+						}, TaskScheduler.Default);
+						return;
+					}
+					await waiting;
+				}
 			}
 			catch (Exception ex)
 			{
