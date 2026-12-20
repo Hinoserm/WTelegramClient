@@ -1844,6 +1844,26 @@ namespace WTelegram
 			}
 		}
 
+		/// <summary>Every request still unanswered past <see cref="CopyMaxAgeMs"/> with no question about it under way is
+		/// asked about (<see cref="CheckStateOrRetryAsync"/>): the server's answer settles it, re-checked every
+		/// <see cref="CopyAnswerTimeoutMs"/>, and past <see cref="ServerMsgIdWindowMs"/> it fails (or, never written,
+		/// goes back to Invoke). Without this only some events started that question (a dead path, a stall of a
+		/// request not yet copied), and a request whose carrier looked alive but was never answered waited forever:
+		/// its caller with it (2026-12-19, a user's lock held for hours by a send that never returned), and for a file
+		/// part, the transfer lease it held, starving every later upload. Pings and the bare request are the
+		/// connection's own, settled by their paths.</summary>
+		private void AskAboutOverdueRpcs()
+		{
+			long now = Environment.TickCount64;
+			Rpc[] pending;
+			lock (_pendingRpcs)
+				pending = [.. _pendingRpcs.Values];
+			foreach (var rpc in pending)
+				if (rpc.query != null && rpc.type != typeof(Pong) && rpc != _bareRpc
+					&& now - rpc.sentTicks > CopyMaxAgeMs && Volatile.Read(ref rpc.stateCheckInFlight) == 0)
+					_ = CheckStateOrRetryAsync(rpc, $"no answer in {CopyMaxAgeMs / 1000} s");
+		}
+
 		/// <summary>After a reconnect within the same session: re-send each pending request with its own
 		/// msg_id; those that cannot be (too old, bare, nothing to send on) get <paramref name="reactorError"/>.</summary>
 		private async Task ResendPendingAfterReconnectAsync(ReactorError reactorError)
@@ -2150,6 +2170,7 @@ namespace WTelegram
 					continue;
 				await CopyStalledRpcsAsync(probe: false);
 				await RescueStrandedRpcsAsync("No live connection", new IOException("No live connection carries the request"));
+				AskAboutOverdueRpcs();
 				LogCopyStats();
 				TransportPath[] snapshot;
 				lock (_pathsLock)
@@ -2641,6 +2662,7 @@ namespace WTelegram
 				// sent) gets a copy on the other path, and its path is probed now. Never a kill.
 				await CopyStalledRpcsAsync(probe: true);
 				await RescueStrandedRpcsAsync("No live connection", new IOException("No live connection carries the request"));
+				AskAboutOverdueRpcs();
 				LogCopyStats();
 
 				DecayPenalties(snapshot);
