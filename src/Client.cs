@@ -925,7 +925,7 @@ namespace WTelegram
 					finally
 					{
 						_fullReconnectStarted = false;
-						oldSemaphore.Release();
+						ReleaseSend(oldSemaphore);
 					}
 				}
 				if (obj != null)
@@ -1659,7 +1659,8 @@ namespace WTelegram
 					try
 					{
 						await written.WaitAsync(TimeSpan.FromMilliseconds(CopyAnswerTimeoutMs));
-						Volatile.Write(ref rpc.stalledAskPath, -1);
+						if (reqId != 0) // (a question written: that path took it)
+							Volatile.Write(ref rpc.stalledAskPath, -1);
 					}
 					catch (TimeoutException)
 					{
@@ -4362,7 +4363,7 @@ namespace WTelegram
 
 				_reactorTask = Reactor(_networkStream, _cts.Token);
 			}
-			_sendSemaphore.Release();
+			ReleaseSend(_sendSemaphore);
 
 			// Start connecting secondary paths in the background BEFORE auth/InitConnection.
 			// Secondary connections only need TCP + obfuscation + registration ping — they share
