@@ -3517,9 +3517,9 @@ namespace WTelegram
 
 		private async Task HandleMessageAsync(IObject obj)
 		{
-			if (_bareRpc != null)
+			if (_bareRpc is Rpc bare) // (read once: InvokeBare's timeout may clear it meanwhile)
 			{
-				var rpc = PullPendingRequest(_bareRpc.msgId);
+				var rpc = PullPendingRequest(bare.msgId);
 				if ((rpc?.type.IsAssignableFrom(obj.GetType())) == true)
 				{
 					_bareRpc = null;
@@ -4574,14 +4574,23 @@ namespace WTelegram
 				if (_paths.Count > 1 && _parentClient == null)
 					continue;
 
-				if (PingInterval <= 0)
-					await this.Ping(ping_id++);
-				else // see https://core.telegram.org/api/optimisation#grouping-updates
+				// (a ping that fails, unanswered past its bound or lost with its connection, is said and the next sent:
+				// the loop lives as long as its connection)
+				try
+				{
+					if (PingInterval <= 0)
+						await this.Ping(ping_id++);
+					else // see https://core.telegram.org/api/optimisation#grouping-updates
 #if DEBUG
-					await this.PingDelayDisconnect(ping_id++, PingInterval * 5);
+						await this.PingDelayDisconnect(ping_id++, PingInterval * 5);
 #else
-					await this.PingDelayDisconnect(ping_id++, PingInterval * 5 / 4);
+						await this.PingDelayDisconnect(ping_id++, PingInterval * 5 / 4);
 #endif
+				}
+				catch (Exception ex) when (!ct.IsCancellationRequested)
+				{
+					Helpers.Log(3, $"{_dcSession?.DcID}>Keepalive ping failed: {ex.Message}");
+				}
 			}
 		}
 
@@ -5224,13 +5233,15 @@ namespace WTelegram
 					// (marked before the write: from here it may reach the server, so it is never given a new msg_id)
 					if (carried != null)
 						Volatile.Write(ref carried.writtenTicks, Environment.TickCount64);
-					var legacyWrite = _networkStream.WriteAsync(buffer, 0, frameLength);
+					var legacyStream = _networkStream; // (the stream written to is the one closed, should it stall)
+					var legacyWrite = legacyStream.WriteAsync(buffer, 0, frameLength);
 					// (a write stalled past its request's settling, by the overdue sweep: the connection is closed, its
 					// reactor reconnects, and the caller is let go; as the multipath write's WhenAny)
 					if (carried != null && await Task.WhenAny(legacyWrite, carried.tcs.Task) != legacyWrite)
 					{
-						_ = legacyWrite.ContinueWith(stalled => _ = stalled.Exception, TaskContinuationOptions.OnlyOnFaulted);
-						_networkStream?.Close();
+						_ = legacyWrite.ContinueWith(stalled => _ = stalled.Exception, CancellationToken.None,
+							TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+						legacyStream.Close();
 						return;
 					}
 					await legacyWrite;
